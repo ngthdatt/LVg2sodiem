@@ -2299,9 +2299,11 @@
     function htmlTableToMatrix(tableEl) {
       const rows = Array.from(tableEl.querySelectorAll('tr'));
       const matrix = [];
+      const mergeOrigins = [];
 
       rows.forEach((tr, rIdx) => {
         if (!matrix[rIdx]) matrix[rIdx] = [];
+        if (!mergeOrigins[rIdx]) mergeOrigins[rIdx] = [];
         let cIdx = 0;
         const cells = Array.from(tr.querySelectorAll('th, td'));
 
@@ -2313,12 +2315,15 @@
             .trim();
           const rowSpan = Math.max(1, parseInt(cell.getAttribute('rowspan') || '1', 10) || 1);
           const colSpan = Math.max(1, parseInt(cell.getAttribute('colspan') || '1', 10) || 1);
+          const originKey = (rowSpan > 1 || colSpan > 1) ? `h_${rIdx}_${cIdx}` : null;
 
           for (let rs = 0; rs < rowSpan; rs++) {
             const rr = rIdx + rs;
             if (!matrix[rr]) matrix[rr] = [];
+            if (!mergeOrigins[rr]) mergeOrigins[rr] = [];
             for (let cs = 0; cs < colSpan; cs++) {
               matrix[rr][cIdx + cs] = text;
+              mergeOrigins[rr][cIdx + cs] = originKey;
             }
           }
           cIdx += colSpan;
@@ -2326,41 +2331,59 @@
       });
 
       const maxCols = matrix.reduce((m, row) => Math.max(m, row.length), 0);
-      return matrix.map((row) => {
+      const outMatrix = matrix.map((row) => {
         const out = new Array(maxCols).fill('');
         for (let i = 0; i < row.length; i++) {
           if (row[i] !== undefined) out[i] = row[i];
         }
         return out;
       });
+      outMatrix._mergeOrigins = mergeOrigins;
+      return outMatrix;
     }
 
-    // Chuyển SheetJS worksheet thành ma trận 2D có mở rộng sheet['!merges']
+    // Chuyển SheetJS worksheet thành ma trận 2D có mở rộng sheet['!merges'] và ghi dấu gốc ô gộp
     function sheetToMatrix(ws) {
+      const range = ws['!ref'] ? XLSX.utils.decode_range(ws['!ref']) : { s: { r: 0, c: 0 }, e: { r: 0, c: 0 } };
+      const rOff = range.s.r || 0;
+      const cOff = range.s.c || 0;
+
       const matrix = XLSX.utils.sheet_to_json(ws, { header: 1, raw: false, defval: '' }).map((row) =>
         row.map((cell) => String(cell ?? '').replace(/\u00A0/g, ' ').replace(/\s+/g, ' ').trim())
       );
+      const mergeOrigins = [];
 
       if (Array.isArray(ws['!merges'])) {
         ws['!merges'].forEach((m) => {
-          const val = matrix[m.s.r]?.[m.s.c] ?? '';
-          for (let r = m.s.r; r <= m.e.r; r++) {
+          const sr = m.s.r - rOff;
+          const sc = m.s.c - cOff;
+          const er = m.e.r - rOff;
+          const ec = m.e.c - cOff;
+          if (er < 0 || ec < 0) return;
+
+          const val = matrix[sr]?.[sc] ?? '';
+          const originKey = `x_${m.s.r}_${m.s.c}`;
+          for (let r = Math.max(0, sr); r <= er; r++) {
             if (!matrix[r]) matrix[r] = [];
-            for (let c = m.s.c; c <= m.e.c; c++) {
+            if (!mergeOrigins[r]) mergeOrigins[r] = [];
+            for (let c = Math.max(0, sc); c <= ec; c++) {
               if (!matrix[r][c]) matrix[r][c] = val;
+              mergeOrigins[r][c] = originKey;
             }
           }
         });
       }
 
       const maxCols = matrix.reduce((m, row) => Math.max(m, row.length), 0);
-      return matrix.map((row) => {
+      const outMatrix = matrix.map((row) => {
         const out = new Array(maxCols).fill('');
         for (let i = 0; i < row.length; i++) {
           if (row[i] !== undefined) out[i] = row[i];
         }
         return out;
       });
+      outMatrix._mergeOrigins = mergeOrigins;
+      return outMatrix;
     }
 
     function normalizeImportedScore(val) {
@@ -2378,7 +2401,7 @@
       if (!nameNorm) return true;
       if (/^\d+$/.test(nameNorm)) return true;
       const blocked = [
-        'hovaten', 'hoten', 'hodem', 'holot', 'tenhs', 'tenhocsinh', 'stt', 'ddgtx', 'ddggk', 'ddgck',
+        'hovaten', 'hoten', 'hodem', 'holot', 'hodemten', 'holotten', 'tenhs', 'tenhocsinh', 'stt', 'ddgtx', 'ddggk', 'ddgck',
         'tongso', 'tongcong', 'thongke', 'soluong', 'tile', 'tyle', 'trungbinh', 'sotot', 'sokha',
         'sodat', 'ghichu', 'giaovien', 'gvbm', 'hieutruong', 'bangiamhieu', 'kyten', 'chuky',
         'xacnhan', 'congtru', 'duoclenlop', 'hoctren', 'hocsinh', 'lop', 'ngaythang',
@@ -2456,12 +2479,18 @@
       for (let c = 0; c < maxCols; c++) {
         const parts = [];
         const normParts = [];
+        let lastTextRow = -1;
+        let lastTextOrigin = null;
         for (let r = headerStart; r <= headerEnd; r++) {
           const raw = String(matrix[r]?.[c] || '').trim();
           const n = normalizeHeaderKey(raw);
-          if (raw && (parts.length === 0 || normParts[normParts.length - 1] !== n)) {
-            parts.push(raw);
-            normParts.push(n);
+          if (raw) {
+            if (parts.length === 0 || normParts[normParts.length - 1] !== n) {
+              parts.push(raw);
+              normParts.push(n);
+            }
+            lastTextRow = r;
+            lastTextOrigin = matrix._mergeOrigins?.[r]?.[c] || null;
           }
         }
         colInfo.push({
@@ -2470,21 +2499,29 @@
           normBottom: normParts[normParts.length - 1] || '',
           normAll: normParts.join('_'),
           normParts,
+          lastTextRow,
+          lastTextOrigin,
         });
       }
 
-      // 1) Nhận dạng cột Họ và tên (gộp hoặc tách Họ đệm + Tên)
+      // 1) Nhận dạng cột Họ và tên (1 cột, gộp ngang tiêu đề 2+ cột không có tiêu đề phụ, hoặc tách rõ Họ đệm + Tên)
+      let nameCols = [];
       let fullNameCol = -1;
       let lastNameCol = -1;
       let firstNameCol = -1;
 
+      const isFullNameNorm = (n) =>
+        n === 'hovaten' || n === 'hoten' || n === 'hotenhocsinh' || n === 'hovatenhocsinh' || n === 'tenhocsinh' || n === 'tenhs';
+      const isLastNameNorm = (n) =>
+        n === 'hodem' || n === 'holot' || n === 'hova' || n === 'hovadem' || n === 'hovatenlot' || n === 'ho';
+
       for (const info of colInfo) {
         const n = info.normBottom;
-        if (n === 'hovaten' || n === 'hoten' || n === 'hotenhocsinh' || n === 'tenhocsinh' || n === 'tenhs') {
+        if (isFullNameNorm(n)) {
           fullNameCol = info.col;
           break;
         }
-        if (n === 'hodem' || n === 'holot' || n === 'hova') {
+        if (isLastNameNorm(n) && lastNameCol === -1) {
           lastNameCol = info.col;
         } else if (n === 'ten' && lastNameCol !== -1 && info.col > lastNameCol && info.col <= lastNameCol + 2) {
           firstNameCol = info.col;
@@ -2496,7 +2533,53 @@
         if (candidate) fullNameCol = candidate.col;
       }
 
-      if (fullNameCol === -1 && !(lastNameCol !== -1 && firstNameCol !== -1)) {
+      if (fullNameCol !== -1) {
+        nameCols = [fullNameCol];
+        const baseInfo = colInfo[fullNameCol];
+        const baseOrigin = baseInfo.lastTextOrigin;
+
+        // Gom tất cả cột liền kề thuộc cùng ô tiêu đề "Họ và tên" được gộp ngang (VD: cột Họ đệm + cột Tên bên dưới)
+        for (let c = fullNameCol + 1; c < maxCols; c++) {
+          const nextInfo = colInfo[c];
+          if (!nextInfo) break;
+          const sameOrigin = Boolean(baseOrigin && nextInfo.lastTextOrigin && nextInfo.lastTextOrigin === baseOrigin);
+          const sameMergedNameText =
+            isFullNameNorm(nextInfo.normBottom) ||
+            (isFullNameNorm(baseInfo.normBottom) && nextInfo.normAll === baseInfo.normAll);
+          if (sameOrigin || sameMergedNameText) {
+            nameCols.push(c);
+          } else {
+            break;
+          }
+        }
+
+        // Dự phòng: trường hợp tiêu đề "Họ và tên" không gộp nhưng để trống ô tiêu đề ngay bên phải để chứa cột Tên
+        if (nameCols.length === 1 && fullNameCol + 1 < maxCols) {
+          const nextCol = fullNameCol + 1;
+          const nextInfo = colInfo[nextCol];
+          if (nextInfo && nextInfo.normAll === '') {
+            const sampleVals = [];
+            for (let r = headerEnd + 1; r < Math.min(matrix.length, headerEnd + 15); r++) {
+              const v = String(matrix[r]?.[nextCol] || '').trim();
+              if (v) sampleVals.push(v);
+            }
+            if (sampleVals.length > 0) {
+              const nonNameTokens = new Set(['x', 'v', 'k', 'p', 'kp', 'd', 'cd', 'co', 'khong', 'dt', 'ht']);
+              const genderTokens = new Set(['nam', 'nu', 'male', 'female', 'm', 'f']);
+              const alphaOnlyCount = sampleVals.filter((v) => {
+                const nv = normalizeHeaderKey(v);
+                return /^[a-zA-ZÀ-ỹ\s]+$/.test(v) && nv.length >= 1 && !nonNameTokens.has(nv);
+              }).length;
+              const genderCount = sampleVals.filter((v) => genderTokens.has(normalizeHeaderKey(v))).length;
+              if (alphaOnlyCount / sampleVals.length >= 0.7 && genderCount / sampleVals.length < 0.75) {
+                nameCols.push(nextCol);
+              }
+            }
+          }
+        }
+      } else if (lastNameCol !== -1 && firstNameCol !== -1) {
+        nameCols = [lastNameCol, firstNameCol];
+      } else {
         return { students: [], detectedLabels: [] };
       }
 
@@ -2589,14 +2672,19 @@
         const row = matrix[r];
         if (!row) continue;
 
-        let name = '';
-        if (lastNameCol !== -1 && firstNameCol !== -1) {
-          const ln = String(row[lastNameCol] || '').trim();
-          const fn = String(row[firstNameCol] || '').trim();
-          name = `${ln} ${fn}`.replace(/\s+/g, ' ').trim();
-        } else {
-          name = String(row[fullNameCol] || '').replace(/\s+/g, ' ').trim();
+        // Ghép toàn bộ cột tên (khử trùng nếu dòng học sinh cũng được gộp ô ngang)
+        const seenOrigin = new Set();
+        const nameParts = [];
+        for (const c of nameCols) {
+          const originKey = matrix._mergeOrigins?.[r]?.[c];
+          if (originKey) {
+            if (seenOrigin.has(originKey)) continue;
+            seenOrigin.add(originKey);
+          }
+          const part = String(row[c] || '').trim();
+          if (part) nameParts.push(part);
         }
+        const name = nameParts.join(' ').replace(/\s+/g, ' ').trim();
 
         const nameNorm = normalizeHeaderKey(name);
         if (!name || isLikelySummaryOrHeaderRow(nameNorm)) continue;
@@ -2615,6 +2703,7 @@
 
       const detectedLabels = [];
       if (lastNameCol !== -1 && firstNameCol !== -1) detectedLabels.push('Họ đệm + Tên');
+      else if (nameCols.length > 1) detectedLabels.push(`Họ và tên (${nameCols.length} cột)`);
       else detectedLabels.push('Họ và tên');
       if (colMap.tx1 !== -1) detectedLabels.push('TX1 → Ô vàng');
       if (colMap.tx2 !== -1) detectedLabels.push('TX2 → Ô vàng');
